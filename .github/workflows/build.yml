@@ -1,0 +1,111 @@
+# Tests the plugin and builds NickelDrop.zip (kept with the run).
+# A tag like v0.1.0 also makes a release with it.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python -m unittest discover -s tests
+
+  # Inside calibre, on Linux: the oldest one it's for, and the newest.
+  calibre:
+    strategy:
+      fail-fast: false
+      matrix:
+        calibre: ["8.0.0", "latest"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: nickel-drop/relay
+          path: relay
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: relay
+      - name: Install calibre
+        env:
+          CALIBRE_VERSION: ${{ matrix.calibre }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libopengl0 libxcb-cursor0 libxkbcommon0 xz-utils
+          curl -fsSL https://download.calibre-ebook.com/linux-installer.sh -o "$RUNNER_TEMP/installer.sh"
+          if [ "$CALIBRE_VERSION" = latest ]; then
+            sudo sh "$RUNNER_TEMP/installer.sh"
+          else
+            sudo sh "$RUNNER_TEMP/installer.sh" "version=$CALIBRE_VERSION"
+          fi
+          calibre --version
+      - name: The relay
+        run: python tests/relay_check.py relay
+      - name: Books
+        run: CALIBRE_CONFIG_DIRECTORY="$(mktemp -d)" QT_QPA_PLATFORM=offscreen calibre-debug tests/books_check.py
+      - name: The plugin in calibre
+        run: NICKELDROP_RELAY=relay python tests/calibre_check.py shots
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: shots-calibre-${{ matrix.calibre }}
+          path: shots
+          if-no-files-found: ignore
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 build.py
+      - uses: actions/upload-artifact@v5
+        with:
+          name: NickelDrop
+          path: dist/NickelDrop.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, calibre, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: NickelDrop
+          path: dist
+      - name: Check the version matches the tag
+        run: |
+          v=$(sed -n 's/^    version = (\([0-9]*\), \([0-9]*\), \([0-9]*\)).*/\1.\2.\3/p' plugin/__init__.py)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "plugin/__init__.py says $v, the tag is $GITHUB_REF_NAME"; exit 1; }
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum NickelDrop.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --title "NickelDrop for calibre ${GITHUB_REF_NAME#v}" \
+            --notes "In calibre: Preferences, Plugins, Load plugin from file, and choose NickelDrop.zip. Then restart calibre. See the README." \
+            NickelDrop.zip SHA256SUMS
